@@ -2733,8 +2733,10 @@ int main(int argc, char* argv[])
     // Load GPIO's through json config file
     try
     {
-        if (loadConfigValues(node, powerSignalMap, TimerMap, eventConfigMap) ==
-            -1)
+        const std::filesystem::path configFilePath =
+            "/usr/share/x86-power-control/power-config-host" + node + ".json";
+        if (loadConfigValues(configFilePath, powerSignalMap, TimerMap,
+                             eventConfigMap) == -1)
         {
             lg2::error("Host{NODE}: Error in Parsing...", "NODE", node);
         }
