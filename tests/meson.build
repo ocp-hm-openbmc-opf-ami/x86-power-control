@@ -22,64 +22,150 @@ if not gtest_dep.found() or not gmock_dep.found()
     endif
 endif
 
-production_sources = ['../src/power_control.cpp']
-
-common_deps = [
-    gtest_dep,
-    gmock_dep,
-    dependency('libgpiodcxx', default_options: ['bindings=cxx']),
-    dependency('libsystemd'),
-    dependency('sdbusplus'),
-    dependency('phosphor-logging'),
-    dependency('nlohmann_json', include_type: 'system'),
-    dependency('boost'),
-    dependency('libpdkhook', fallback: ['libpdkhook', 'libpdkhook_dep']),
-]
-
-common_cpp_args = [
-    '-DBOOST_ALL_NO_LIB',
-    '-DBOOST_SYSTEM_NO_DEPRECATED',
-    '-DBOOST_ERROR_CODE_HEADER_ONLY',
-    '-DBOOST_NO_RTTI',
-    '-DBOOST_NO_TYPEID',
-    '-DBOOST_ASIO_DISABLE_THREADS',
-    '-DUNIT_TESTING',
-    '-Wno-psabi',
-]
-
-common_link_args = [
-    '-lcrypt',
-    '-lstdc++fs',
-    '-Wl,--allow-multiple-definition',
-]
-
-# PersistentState() creates /var/lib/power-control at static-init time.
-# Pre-create it; try unprivileged first, fall back to passwordless sudo.
-setup_state_dir = custom_target(
-    'setup_state_dir',
-    command: [
-        'sh', '-c',
-        'mkdir -p /var/lib/power-control 2>/dev/null || sudo -n mkdir -p /var/lib/power-control',
-    ],
-    output: 'state_dir.stamp',
-    capture: true,
-    build_always_stale: true,
+# The tests include the daemon source so that its static functions can be
+# reached; the daemon's main() is run from a thread.
+power_control_test = executable(
+    'power_control_test',
+    'power_control_test.cpp',
+    include_directories: include_directories('../src'),
+    cpp_args: cpp_args,
+    implicit_include_directories: false,
+    dependencies: [deps, pdkhook_deps, gtest_dep, gmock_dep],
 )
-
-unit_test_exe = executable(
-    'unit_test_power_control',
-    [
-        'test_main.cpp',
-        'test_power_control.cpp',
-    ] + production_sources,
-    include_directories: include_directories('..', '../src'),
-    dependencies: common_deps,
-    cpp_args: common_cpp_args,
-    link_args: common_link_args,
-)
-
 test(
-    'unit_test_power_control',
-    unit_test_exe,
-    depends: setup_state_dir,
+    'power_control_test',
+    power_control_test,
+    timeout: 600,
+    env: {
+        'WDOG_TEST_MODE': 'tests',
+        'WDOG_GTEST_FILTER': '-Rejections.*:-Variants.*',
+    },
 )
+
+# Refused requests end the daemon, so every case needs its own process
+rejection_cases = [
+    'host_bogus',
+    'chassis_bogus',
+    'restart_bogus',
+    'host_masked_Off',
+    'host_masked_On',
+    'host_masked_Reboot',
+    'host_masked_GracefulWarmReboot',
+    'host_masked_ForceWarmReboot',
+    'chassis_masked_Off',
+    'chassis_masked_On',
+    'chassis_masked_PowerCycle',
+    'timed_host_bogus',
+    'timed_host_masked_Off',
+    'timed_host_masked_On',
+    'timed_host_masked_Reboot',
+    'timed_host_masked_GracefulWarmReboot',
+    'timed_host_masked_ForceWarmReboot',
+    'timed_chassis_masked_Off',
+    'timed_chassis_masked_PowerCycle',
+    'timed_chassis_bogus',
+]
+foreach c : rejection_cases
+    test(
+        'power_control_reject_' + c,
+        power_control_test,
+        timeout: 60,
+        env: {
+            'WDOG_TEST_MODE': 'tests',
+            'WDOG_GTEST_FILTER': 'Rejections.*',
+            'WDOG_CASE': c,
+        },
+    )
+endforeach
+
+variants = [
+    'cfg_missing_file',
+    'cfg_bad_json',
+    'cfg_no_powerout',
+    'cfg_no_resetout',
+    'cfg_no_name',
+    'cfg_unknown_name',
+    'cfg_no_type',
+    'cfg_bad_type',
+    'cfg_no_linename',
+    'cfg_no_polarity',
+    'cfg_bad_polarity',
+    'cfg_dbus_missing_field',
+    'cfg_bad_regex',
+    'fail_PS_PWROK',
+    'fail_SIO_POWER_GOOD',
+    'fail_SIO_ONCONTROL',
+    'fail_SIO_S5',
+    'fail_POWER_BUTTON',
+    'fail_RESET_BUTTON',
+    'fail_NMI_BUTTON',
+    'fail_ID_BUTTON',
+    'fail_POST_COMPLETE',
+    'fail_NMI_OUT',
+    'fail_POWER_OUT',
+    'fail_RESET_OUT',
+    'fail_fd_PS_PWROK',
+    'fail_fd_SIO_POWER_GOOD',
+    'fail_fd_SIO_ONCONTROL',
+    'fail_fd_SIO_S5',
+    'fail_fd_POWER_BUTTON',
+    'fail_fd_RESET_BUTTON',
+    'fail_fd_POST_COMPLETE',
+    'missing_PS_PWROK',
+    'missing_SIO_POWER_GOOD',
+    'missing_SIO_ONCONTROL',
+    'missing_SIO_S5',
+    'missing_POWER_BUTTON',
+    'missing_RESET_BUTTON',
+    'missing_POST_COMPLETE',
+    'missing_NMI_OUT',
+    'missing_POWER_OUT',
+    'missing_RESET_OUT',
+    'missing_NMI_BUTTON',
+    'missing_ID_BUTTON',
+    'fail_HPM_STBY_EN',
+    'hpm',
+    'nosio',
+    'nmi_unpowered',
+    'no_event_configs',
+    'restore_alwayson',
+    'restore_none',
+    'restore_norestore',
+    'restore_delay',
+    'no_aclost',
+    'state_missing',
+    'state_bad',
+    'no_settings',
+    'services_fail',
+    'state_dir',
+    'bad_bus',
+    'throw_PS_PWROK',
+    'throw_SIO_POWER_GOOD',
+    'throw_SIO_ONCONTROL',
+    'throw_SIO_S5',
+    'throw_POWER_BUTTON',
+    'throw_RESET_BUTTON',
+    'throw_NMI_BUTTON',
+    'throw_ID_BUTTON',
+    'throw_POST_COMPLETE',
+    'state_dir_fail',
+    'name_denied_0',
+    'name_denied_1',
+    'ps_good_at_start',
+    'sio_good_at_start',
+    'dbus_present',
+    'dbus_regex',
+    'dbus_late',
+]
+foreach v : variants
+    test(
+        'power_control_variant_' + v,
+        power_control_test,
+        timeout: 60,
+        env: {
+            'WDOG_TEST_MODE': 'tests',
+            'WDOG_GTEST_FILTER': 'Variants.*',
+            'WDOG_VARIANT': v,
+        },
+    )
+endforeach
