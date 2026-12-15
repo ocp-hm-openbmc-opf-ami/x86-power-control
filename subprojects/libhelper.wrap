@@ -1,0 +1,7 @@
+[wrap-git]
+directory = libhelper
+url = https://git.ami.com/core/ami-bmc/one-tree/core/libhelper.git
+revision = HEAD
+
+[provide]
+libhelper = libhelper_dep
