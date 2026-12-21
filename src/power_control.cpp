@@ -1,5 +1,5 @@
 /*
-// Copyright (c) 2018-2025 Intel Corporation
+// Copyright (c) 2018-2026 Intel Corporation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -13,9 +13,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 */
+
 #include "power_control.hpp"
 
 #include <stdio.h>
+#include "config_parser.hpp"
+
 #include <sys/sysinfo.h>
 #include <systemd/sd-journal.h>
 
@@ -66,39 +69,6 @@ std::atomic<bool> chassis_timer(false);
 std::atomic<bool> host_timer(false);
 std::atomic<bool> power_timer(false);
 
-enum class DbusConfigType
-{
-    name = 1,
-    path,
-    interface,
-    property
-};
-
-// Mandatory config parameters for dbus inputs
-boost::container::flat_map<DbusConfigType, std::string> dbusParams = {
-    {DbusConfigType::name, "DbusName"},
-    {DbusConfigType::path, "Path"},
-    {DbusConfigType::interface, "Interface"},
-    {DbusConfigType::property, "Property"}};
-
-enum class ConfigType
-{
-    GPIO = 1,
-    DBUS
-};
-
-struct ConfigData
-{
-    std::string name;
-    std::string lineName;
-    std::string dbusName;
-    std::string path;
-    std::string interface;
-    std::optional<std::regex> matchRegex;
-    bool polarity;
-    ConfigType type;
-};
-
 static ConfigData powerOutConfig;
 static ConfigData powerOkConfig;
 static ConfigData resetOutConfig;
@@ -107,6 +77,7 @@ static ConfigData sioPwrGoodConfig;
 static ConfigData sioOnControlConfig;
 static ConfigData sioS5Config;
 static ConfigData postCompleteConfig;
+static ConfigData platformResetConfig;
 static ConfigData powerButtonConfig;
 static ConfigData resetButtonConfig;
 static ConfigData idButtonConfig;
@@ -125,6 +96,7 @@ boost::container::flat_map<std::string, ConfigData*> powerSignalMap = {
     {"SioOnControl", &sioOnControlConfig},
     {"SIOS5", &sioS5Config},
     {"PostComplete", &postCompleteConfig},
+    {"PlatformReset", &platformResetConfig},
     {"PowerButton", &powerButtonConfig},
     {"ResetButton", &resetButtonConfig},
     {"IdButton", &idButtonConfig},
@@ -173,7 +145,7 @@ boost::container::flat_map<std::string, int> TimerMap = {
     {"ForceOffPulseMs", 15000},
     {"ResetPulseMs", 500},
     {"PowerCycleMs", 5000},
-    {"SioPowerGoodWatchdogMs", 1000},
+    {"SioPowerGoodWatchdogMs", 12000},
     {"PowerOKWatchdogMs", 8000},
     {"GracefulPowerOffS", (5 * 60)},
     {"WarmResetCheckMs", 500},
@@ -181,8 +153,12 @@ boost::container::flat_map<std::string, int> TimerMap = {
     {"SlotPowerCycleMs", 200},
     {"DbusGetPropertyRetry", 1000}};
 
+// This map contains all event config values that are to be read from json
+// config
+boost::container::flat_map<std::string, bool> eventConfigMap = {
+    {"NMIWhenPoweredOff", true}};
+
 static bool nmiEnabled = true;
-static bool nmiWhenPoweredOff = true;
 static bool sioEnabled = true;
 
 // Timers
@@ -236,12 +212,14 @@ static gpiod::line idButtonLine;
 static boost::asio::posix::stream_descriptor idButtonEvent(io);
 static gpiod::line postCompleteLine;
 static boost::asio::posix::stream_descriptor postCompleteEvent(io);
+static gpiod::line PlatformResetLine;
+static boost::asio::posix::stream_descriptor platformResetEvent(io);
 static gpiod::line nmiOutLine;
 static gpiod::line slotPowerLine;
 
 static constexpr uint8_t beepPowerFail = 8;
 
-static void beep(const uint8_t& beepPriority)
+static void beep(uint8_t beepPriority)
 {
     lg2::info("Beep with priority: {BEEP_PRIORITY}", "BEEP_PRIORITY",
               beepPriority);
@@ -515,16 +493,10 @@ static void sendPowerControlEvent(const Event event)
 
 static uint64_t getCurrentTimeMs()
 {
-    struct timespec time = {};
-
-    if (clock_gettime(CLOCK_REALTIME, &time) < 0)
-    {
-        return 0;
-    }
-    uint64_t currentTimeMs = static_cast<uint64_t>(time.tv_sec) * 1000;
-    currentTimeMs += static_cast<uint64_t>(time.tv_nsec) / 1000 / 1000;
-
-    return currentTimeMs;
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count());
 }
 
 static constexpr std::string_view getHostState(const PowerState state)
@@ -669,7 +641,7 @@ static std::string getRestartCause(RestartCause cause)
     switch (cause)
     {
         case RestartCause::command:
-            return "xyz.openbmc_project.State.Host.RestartCause.IpmiCommand";
+            return "xyz.openbmc_project.State.Host.RestartCause.RemoteCommand";
         case RestartCause::resetButton:
             return "xyz.openbmc_project.State.Host.RestartCause.ResetButton";
         case RestartCause::powerButton:
@@ -698,19 +670,19 @@ static void clearRestartCause()
 }
 static void setRestartCauseProperty(const std::string& cause)
 {
-    if (!restartCauseIface)
+    if (!hostIface)
     {
         return;
     }
     lg2::info("RestartCause set to {RESTART_CAUSE}", "RESTART_CAUSE", cause);
-    restartCauseIface->set_property("RestartCause", cause);
+    hostIface->set_property("RestartCause", cause);
 }
 
 #ifdef USE_ACBOOT
 static void resetACBootProperty()
 {
     if ((causeSet.contains(RestartCause::command)) ||
-        (causeSet.contains(RestartCause::softReset)))
+        ((causeSet.contains(RestartCause::softReset)) && ignoreNextSoftReset))
     {
         conn->async_method_call(
             [](boost::system::error_code ec) {
@@ -1045,7 +1017,7 @@ void PersistentState::saveState()
     appStateStream << stateData.dump(indentationSize);
 }
 
-static constexpr const char* setingsService = "xyz.openbmc_project.Settings";
+static constexpr const char* settingsService = "xyz.openbmc_project.Settings";
 static constexpr const char* powerRestorePolicyIface =
     "xyz.openbmc_project.Control.Power.RestorePolicy";
 #ifdef USE_ACBOOT
@@ -1111,18 +1083,18 @@ void PowerRestoreController::run()
             *conn,
             match_rules::interfacesAdded() +
                 match_rules::argNpath(0, powerRestorePolicyObject) +
-                match_rules::sender(setingsService),
+                match_rules::sender(settingsService),
             powerRestoreConfigHandler, this);
 #ifdef USE_ACBOOT
         matches.emplace_back(*conn,
                              match_rules::interfacesAdded() +
                                  match_rules::argNpath(0, powerACBootObject) +
-                                 match_rules::sender(setingsService),
+                                 match_rules::sender(settingsService),
                              powerRestoreConfigHandler, this);
         matches.emplace_back(*conn,
                              match_rules::propertiesChanged(powerACBootObject,
                                                             powerACBootIface) +
-                                 match_rules::sender(setingsService),
+                                 match_rules::sender(settingsService),
                              powerRestoreConfigHandler, this);
 #endif // USE_ACBOOT
     }
@@ -1137,7 +1109,7 @@ void PowerRestoreController::run()
             }
             setProperties(properties);
         },
-        setingsService, powerRestorePolicyObject,
+        settingsService, powerRestorePolicyObject,
         "org.freedesktop.DBus.Properties", "GetAll", powerRestorePolicyIface);
 
 #ifdef USE_ACBOOT
@@ -1151,7 +1123,7 @@ void PowerRestoreController::run()
             }
             setProperties(properties);
         },
-        setingsService, powerACBootObject, "org.freedesktop.DBus.Properties",
+        settingsService, powerACBootObject, "org.freedesktop.DBus.Properties",
         "GetAll", powerACBootIface);
 #endif
 }
@@ -1360,7 +1332,7 @@ static bool requestGPIOEvents(
     return true;
 }
 
-static bool setGPIOOutput(const std::string& name, const int value,
+static bool setGPIOOutput(const std::string& name, bool value,
                           gpiod::line& gpioLine)
 {
     // Find the GPIO line
@@ -1390,7 +1362,7 @@ static bool setGPIOOutput(const std::string& name, const int value,
 }
 
 static int setMaskedGPIOOutputForMs(gpiod::line& maskedGPIOLine,
-                                    const std::string& name, const int value,
+                                    const std::string& name, bool value,
                                     const int durationMs)
 {
     // Set the masked GPIO line to the specified value
@@ -1417,7 +1389,7 @@ static int setMaskedGPIOOutputForMs(gpiod::line& maskedGPIOLine,
     return 0;
 }
 
-static int setGPIOOutputForMs(const ConfigData& config, const int value,
+static int setGPIOOutputForMs(const ConfigData& config, bool value,
                               const int durationMs)
 {
     // If the requested GPIO is masked, use the mask line to set the output
@@ -1844,7 +1816,7 @@ static void currentHostStateMonitor()
                 // when power state is changed to OFF. This resulted in
                 // 'OperatingSystemState' to stay at 'Standby', even though
                 // system is OFF. Set 'OperatingSystemState' to 'Inactive'
-                // if HostState is trurned to OFF.
+                // if HostState is turned to OFF.
                 setOperatingSystemState(OperatingSystemStateStage::Inactive);
 
                 // Set the restart cause set for this restart
@@ -2363,7 +2335,7 @@ static void nmiSetEnableProperty(bool value)
 
 static void nmiReset(void)
 {
-    const static constexpr int nmiOutPulseTimeMs = 200;
+    constexpr int nmiOutPulseTimeMs = 200;
 
     lg2::info("NMI out action");
     nmiOutLine.set_value(nmiOutConfig.polarity);
@@ -2458,7 +2430,7 @@ static void setNmiSource()
 static void nmiButtonHandler(bool state)
 {
     // Don't handle event if host not running and config doesn't force it
-    if (!nmiWhenPoweredOff &&
+    if (!eventConfigMap["NMIWhenPoweredOff"] &&
         getHostState(powerState) !=
             "xyz.openbmc_project.State.Host.HostState.Running")
     {
@@ -2487,50 +2459,18 @@ static void idButtonHandler(bool state)
     idButtonIface->set_property("ButtonPressed", asserted);
 }
 
-static void pltRstHandler(bool pltRst)
+[[maybe_unused]] static void platformResetHandler(bool state)
 {
-    if (pltRst)
+    bool asserted = state == platformResetConfig.polarity;
+    if (asserted)
     {
-        sendPowerControlEvent(Event::pltRstDeAssert);
+        lg2::info("Platform reset asserted");
+        sendPowerControlEvent(Event::pltRstAssert);
     }
     else
     {
-        sendPowerControlEvent(Event::pltRstAssert);
-    }
-}
-
-[[maybe_unused]] static void hostMiscHandler(sdbusplus::message_t& msg)
-{
-    std::string interfaceName;
-    boost::container::flat_map<std::string, std::variant<bool>>
-        propertiesChanged;
-    try
-    {
-        msg.read(interfaceName, propertiesChanged);
-    }
-    catch (const std::exception& e)
-    {
-        lg2::error("Unable to read Host Misc status: {ERROR}", "ERROR", e);
-        return;
-    }
-    if (propertiesChanged.empty())
-    {
-        lg2::error("ERROR: Empty Host.Misc PropertiesChanged signal received");
-        return;
-    }
-
-    for (auto& [property, value] : propertiesChanged)
-    {
-        if (property == "ESpiPlatformReset")
-        {
-            bool* pltRst = std::get_if<bool>(&value);
-            if (pltRst == nullptr)
-            {
-                lg2::error("{PROPERTY} property invalid", "PROPERTY", property);
-                return;
-            }
-            pltRstHandler(*pltRst);
-        }
+        lg2::info("Platform reset de-asserted");
+        sendPowerControlEvent(Event::pltRstDeAssert);
     }
 }
 
@@ -2547,179 +2487,6 @@ static void postCompleteHandler(bool state)
         sendPowerControlEvent(Event::postCompleteDeAssert);
         setOperatingSystemState(OperatingSystemStateStage::Inactive);
     }
-}
-
-static int loadConfigValues()
-{
-    const std::string configFilePath =
-        "/usr/share/x86-power-control/power-config-host" + power_control::node +
-        ".json";
-    std::ifstream configFile(configFilePath.c_str());
-    if (!configFile.is_open())
-    {
-        lg2::error("loadConfigValues: Cannot open config path \'{PATH}\'",
-                   "PATH", configFilePath);
-        return -1;
-    }
-    auto jsonData = nlohmann::json::parse(configFile, nullptr, true, true);
-
-    if (jsonData.is_discarded())
-    {
-        lg2::error("Power config readings JSON parser failure");
-        return -1;
-    }
-    auto gpios = jsonData["gpio_configs"];
-    auto timers = jsonData["timing_configs"];
-
-    ConfigData* tempGpioData;
-
-    for (nlohmann::json& gpioConfig : gpios)
-    {
-        if (!gpioConfig.contains("Name"))
-        {
-            lg2::error("The 'Name' field must be defined in Json file");
-            return -1;
-        }
-
-        // Iterate through the powersignal map to check if the gpio json config
-        // entry is valid
-        std::string gpioName = gpioConfig["Name"];
-        auto signalMapIter = powerSignalMap.find(gpioName);
-        if (signalMapIter == powerSignalMap.end())
-        {
-            lg2::error(
-                "{GPIO_NAME} is not a recognized power-control signal name",
-                "GPIO_NAME", gpioName);
-            return -1;
-        }
-
-        // assign the power signal name to the corresponding structure reference
-        // from map then fillup the structure with coressponding json config
-        // value
-        tempGpioData = signalMapIter->second;
-        tempGpioData->name = gpioName;
-
-        if (!gpioConfig.contains("Type"))
-        {
-            lg2::error("The \'Type\' field must be defined in Json file");
-            return -1;
-        }
-
-        std::string signalType = gpioConfig["Type"];
-        if (signalType == "GPIO")
-        {
-            tempGpioData->type = ConfigType::GPIO;
-        }
-        else if (signalType == "DBUS")
-        {
-            tempGpioData->type = ConfigType::DBUS;
-        }
-        else
-        {
-            lg2::error("{TYPE} is not a recognized power-control signal type",
-                       "TYPE", signalType);
-            return -1;
-        }
-
-        if (tempGpioData->type == ConfigType::GPIO)
-        {
-            if (gpioConfig.contains("LineName"))
-            {
-                tempGpioData->lineName = gpioConfig["LineName"];
-            }
-            else
-            {
-                lg2::error(
-                    "The \'LineName\' field must be defined for GPIO configuration");
-                return -1;
-            }
-            if (gpioConfig.contains("Polarity"))
-            {
-                std::string polarity = gpioConfig["Polarity"];
-                if (polarity == "ActiveLow")
-                {
-                    tempGpioData->polarity = false;
-                }
-                else if (polarity == "ActiveHigh")
-                {
-                    tempGpioData->polarity = true;
-                }
-                else
-                {
-                    lg2::error(
-                        "Polarity defined but not properly setup. Please only ActiveHigh or ActiveLow. Currently set to {POLARITY}",
-                        "POLARITY", polarity);
-                    return -1;
-                }
-            }
-            else
-            {
-                lg2::error("Polarity field not found for {GPIO_NAME}",
-                           "GPIO_NAME", tempGpioData->lineName);
-                return -1;
-            }
-        }
-        else
-        {
-            // if dbus based gpio config is defined read and update the dbus
-            // params corresponding to the gpio config instance
-            for (auto& [key, dbusParamName] : dbusParams)
-            {
-                if (!gpioConfig.contains(dbusParamName))
-                {
-                    lg2::error(
-                        "The {DBUS_NAME} field must be defined for Dbus configuration ",
-                        "DBUS_NAME", dbusParamName);
-                    return -1;
-                }
-            }
-            tempGpioData->dbusName =
-                gpioConfig[dbusParams[DbusConfigType::name]];
-            tempGpioData->path = gpioConfig[dbusParams[DbusConfigType::path]];
-            tempGpioData->interface =
-                gpioConfig[dbusParams[DbusConfigType::interface]];
-            tempGpioData->lineName =
-                gpioConfig[dbusParams[DbusConfigType::property]];
-
-            // dbus-based inputs must be active-high.
-            tempGpioData->polarity = true;
-
-            // MatchRegex is optional
-            auto item = gpioConfig.find("MatchRegex");
-            if (item != gpioConfig.end())
-            {
-                try
-                {
-                    tempGpioData->matchRegex = std::regex(*item);
-                }
-                catch (const std::regex_error& e)
-                {
-                    lg2::error("Invalid MatchRegex for {NAME}: {ERR}", "NAME",
-                               gpioName, "ERR", e.what());
-                    return -1;
-                }
-            }
-        }
-    }
-
-    // read and store the timer values from json config to Timer Map
-    for (auto& [key, timerValue] : TimerMap)
-    {
-        if (timers.contains(key.c_str()))
-        {
-            timerValue = timers[key.c_str()];
-        }
-    }
-
-    // If "events_configs" key is not in json config, fallback to null
-    auto events = jsonData.value("event_configs",
-                                 nlohmann::json(nlohmann::json::value_t::null));
-    if (events.is_object())
-    {
-        nmiWhenPoweredOff = events.value("NMIWhenPoweredOff", true);
-    }
-
-    return 0;
 }
 
 template <typename T>
@@ -2966,7 +2733,10 @@ int main(int argc, char* argv[])
     // Load GPIO's through json config file
     try
     {
-        if (loadConfigValues() == -1)
+        const std::filesystem::path configFilePath =
+            "/usr/share/x86-power-control/power-config-host" + node + ".json";
+        if (loadConfigValues(configFilePath, powerSignalMap, TimerMap,
+                             eventConfigMap) == -1)
         {
             lg2::error("Host{NODE}: Error in Parsing...", "NODE", node);
         }
@@ -3249,11 +3019,21 @@ int main(int argc, char* argv[])
     }
 
 #ifdef USE_PLT_RST
-    sdbusplus::bus::match_t pltRstMatch(
-        *conn,
-        "type='signal',interface='org.freedesktop.DBus.Properties',member='"
-        "PropertiesChanged',arg0='xyz.openbmc_project.State.Host.Misc'",
-        hostMiscHandler);
+    if (platformResetConfig.type == ConfigType::GPIO)
+    {
+        if (!requestGPIOEvents(platformResetConfig.lineName,
+                               platformResetHandler, PlatformResetLine,
+                               platformResetEvent))
+        {
+            return -1;
+        }
+    }
+    else if (platformResetConfig.type == ConfigType::DBUS)
+    {
+        static sdbusplus::bus::match_t platformResetEventMonitor =
+            power_control::dbusGPIOMatcher(platformResetConfig,
+                                           platformResetHandler);
+    }
 #endif
 
     // Request POST_COMPLETE GPIO events
@@ -3622,6 +3402,10 @@ int main(int argc, char* argv[])
     hostIface->register_property("CurrentHostState",
                                  std::string(getHostState(powerState)));
 
+    hostIface->register_property(
+        "RestartCause",
+        std::string("xyz.openbmc_project.State.Host.RestartCause.Unknown"));
+
     hostIface->initialize();
 
     // Chassis Control Service
@@ -3880,7 +3664,7 @@ int main(int argc, char* argv[])
 
     if (!slotPowerConfig.lineName.empty())
     {
-        if (!setGPIOOutput(slotPowerConfig.lineName, 1, slotPowerLine))
+        if (!setGPIOOutput(slotPowerConfig.lineName, true, slotPowerLine))
         {
             return -1;
         }
@@ -4270,10 +4054,6 @@ int main(int argc, char* argv[])
         restartCauseIface = restartCauseServer.add_interface(
             "/xyz/openbmc_project/control/host" + node + "/restart_cause",
             "xyz.openbmc_project.Control.Host.RestartCause");
-
-        restartCauseIface->register_property(
-            "RestartCause",
-            std::string("xyz.openbmc_project.State.Host.RestartCause.Unknown"));
 
         restartCauseIface->register_property(
             "RequestedRestartCause",

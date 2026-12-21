@@ -45,13 +45,23 @@ if get_option('tests').enabled()
     meson.override_dependency('phosphor-logging', phosphor_logging_dep)
 endif
 
+boost = dependency(
+    'boost',
+    version: '>=1.88.0',
+    include_type: 'system',
+    fallback: 'boost-meson',
+)
+
+# Set config file
+config_file = get_option('config-file')
+
 deps = [
     dependency('libgpiodcxx', default_options: ['bindings=cxx']),
     dependency('libsystemd'),
     dependency('sdbusplus'),
     dependency('phosphor-logging'),
     dependency('nlohmann_json', include_type: 'system'),
-    dependency('boost'),
+    boost,
 ]
 
 if get_option('tests').enabled()
@@ -62,6 +72,7 @@ endif
 
 executable(
     'power-control',
+    'src/config_parser.cpp',
     'src/power_control.cpp',
     include_directories: include_directories('src'),
     cpp_args: cpp_args,
@@ -81,8 +92,9 @@ if systemd.found()
 endif
 
 install_data(
-    'config/power-config-host0.json',
+    'config/' + config_file + '.json',
     install_dir: '/usr/share/x86-power-control/',
+    rename: 'power-config-host0.json',
 )
 
 if get_option('tests').enabled()
